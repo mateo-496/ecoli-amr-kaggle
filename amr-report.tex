@@ -1,0 +1,369 @@
+\documentclass[10pt]{article}
+\usepackage[letterpaper, left=1.5in, right=1.5in, top=1in, bottom=1in]{geometry}
+\usepackage{times}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{titlesec}
+\usepackage[hidelinks]{hyperref}
+\usepackage{microtype}
+
+\titleformat{\section}{\large\bfseries}{\thesection}{1em}{\MakeUppercase}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{1em}{\MakeUppercase}
+\titleformat{\subsubsection}{\normalsize\bfseries}{\thesubsubsection}{1em}{\MakeUppercase}
+\captionsetup{font=small, labelfont=bf, labelsep=period}
+\setlength{\parskip}{0pt}
+\renewcommand{\arraystretch}{1.15}
+
+\title{\bfseries\Large Predicting Antibiotic Resistance in \textit{E. coli}\\ from $k$-mer Profiles}
+\author{Mateo Mangialomini \qquad Maxime Tran \qquad Adrien Marie Saouma}
+\date{}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\tableofcontents
+\newpage
+\setcounter{page}{1}
+
+\section{Introduction}
+
+Antimicrobial resistance (AMR) is recognized by the World Health Organization as one of the top ten
+global public health threats. The rapid emergence of resistant bacterial strains, particularly in
+\textit{Escherichia coli}, compromises the effectiveness of standard antibiotic treatments. While
+whole-genome sequencing has become routine, translating raw genomic data into accurate predictions of
+phenotypic resistance remains a major bioinformatics challenge.
+
+This Kaggle competition provides a real-world classification task: predict whether an \textit{E. coli}
+isolate is resistant or susceptible to a specific antibiotic using pre-computed $k$-mer count matrices
+derived from its genome, supplemented by rich metadata (geographical origin, isolation source,
+collection date, etc.). The evaluation metric is the macro-averaged F1 score, which appropriately
+handles the expected class imbalance.
+
+In this work, we propose a robust model combining TF--IDF transformation of high-dimensional $k$-mer
+profiles, variance-based and SVD feature selection, integration of metadata features, and an ensemble
+of XGBoost, CatBoost, LightGBM, random forest and regularized logistic regression models.
+
+\section{Feature Selection}
+
+The training set is composed of 1{,}939 samples with 1 million features. In order to avoid the curse of
+dimensionality and to reduce computational cost, we processed our data. We also believed the metadata
+to be of use for AMR detection.
+
+\subsection{Variance}
+
+First we decided to reduce the number of $k$-mers to 100{,}000 using variance selection. We believe that
+$k$-mers with low variance do not have an important impact on the classification. On one hand, $k$-mers
+present or absent in most genomes have low variance and do not give information regarding antibiotic
+mutations. On the other hand, $k$-mers linked to resistance mechanisms show higher variance.
+
+Figure~\ref{fig:variance} presents histograms comparing the differences in means and standard deviations
+for the 10{,}000 highest variance features and the 10{,}000 lowest variance features. The high variance
+features show a positive skew in mean differences (up to 8), indicating significant shifts in average
+values across classes. In contrast, low variance $k$-mers cluster around zero, showing low discriminative
+power. The standard deviation differences plot shows a similar trend, with high variance features
+displaying more class-specific variability than the low variance ones. This analysis therefore confirms
+that variance filtering is a good way of retaining the most information while greatly reducing the
+number of features.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.49\textwidth]{fig-000.png}
+\hfill
+\includegraphics[width=0.49\textwidth]{fig-002.png}
+\caption{Difference histograms between class 1 and class 0 (means and standard deviations).}
+\label{fig:variance}
+\end{figure}
+
+\subsection{TF--IDF Transformation}
+
+To reduce the impact of genome length variation and to emphasize $k$-mers that truly matter for the
+prediction, we applied a TF--IDF (term frequency--inverse document frequency) normalization. In this
+formulation, each genome is treated as a ``document'' and each $k$-mer as a ``term'' within a shared
+vocabulary. Let us first describe how this normalization works and then its impact on the model.
+
+For $k$-mer $j$, let $c_{ij}$ denote the count of that $k$-mer in genome $i$. The term frequency is given by
+\[
+\mathrm{tf}_{ij} = \frac{c_{ij}}{\mathrm{row\ sum}_i}.
+\]
+This converts absolute counts into relative frequencies, preventing longer genomes from dominating simply
+due to larger total $k$-mer counts.
+
+Let $N$ be the number of genomes in the training set and $\mathrm{df}_j$ the number of genomes containing
+$k$-mer $j$. The IDF is given by
+\[
+\mathrm{idf}_j = \log\!\left(\frac{1+N}{1+\mathrm{df}_j}\right) + 1.
+\]
+This downweights $k$-mers that are widespread across genomes and therefore less informative.
+
+The final TF--IDF is given by
+\[
+\mathrm{tfidf}_{ij} = \mathrm{tf}_{ij}\cdot \mathrm{idf}_j,
+\]
+which emphasizes $k$-mers that are frequent within a specific genome but rare across all. The point was
+to give lower weights to $k$-mers that are frequently present in the genomes, as they probably represent
+core sequences that do not trigger resistance when mutated, and to give higher weights to those that are
+scarcer across all genomes but still frequent in some.
+
+In order to support the use of this normalization, we ran an ablation study: our model was trained once
+with TF--IDF and once without it. The results are displayed in Table~\ref{tab:ablation}.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{lcc}
+\toprule
+TF--IDF & Public F1 score & Private F1 score \\
+\midrule
+Excluded & 0.76222 & 0.72490 \\
+Included & 0.78890 & 0.72093 \\
+\bottomrule
+\end{tabular}
+\caption{Ablation study of TF--IDF.}
+\label{tab:ablation}
+\end{table}
+
+One can observe that the F1 score increased by 2.7 points on the public test using TF--IDF, showing its
+importance. On the private set, however, it showed a slight decrease of 0.4 points. A hypothesis would be
+that the transformation correctly highlighted the discriminative $k$-mers in the training data but
+overspecialized on them. Indeed, the test set, having a phylogenetic split, introduced genomes that are
+not represented in the training set. While thinking about this transformation, we focused too much on the
+ablation results and did not consider that it would affect the robustness of our model. Fortunately,
+robustness was covered by our ensemble model (Section~\ref{sec:ensemble}). Moreover, we used the default
+hyperparameters in our implementation. To increase performance, it would have been interesting to tune
+sublinear TF scaling, IDF smoothing and vector normalization.
+
+\subsection{TruncatedSVD}
+
+Even after variance filtering and TF--IDF, the dataset still contains far more features (100{,}000) than
+samples (1{,}939). Many of these $k$-mers are also correlated, which increases the feature space without
+adding much useful information and can affect how the model learns.
+
+TruncatedSVD helps to solve these issues by reducing the dimensionality of the TF--IDF matrix. Unlike PCA,
+it does not center the data before computing the decomposition, which makes it suitable for
+high-dimensional matrices like ours.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig-004.png}
+\caption{Correlation matrices of a subset of 300 features from the TF--IDF matrix before the TruncatedSVD
+transformation (left) and after it (right). As the features are different, so are the subsets.}
+\label{fig:corr}
+\end{figure}
+
+The left plot of Figure~\ref{fig:corr} shows the correlation structure in a random subset of 300 $k$-mers.
+One can observe that several groups of features are strongly correlated, illustrating the redundancy
+present in the original matrix.
+
+We keep 1{,}000 components after applying TruncatedSVD. These components are orthogonal, meaning they are
+uncorrelated and capture distinct directions of variation in the data. This can be seen in the right plot
+of Figure~\ref{fig:corr}. This process reduces redundancy and gives the model a more compact
+representation to work with.
+
+\subsection{Metadata}
+
+The provided metadata contains six categorical fields (organism group, isolation type, location, isolation
+source, laboratory typing platform, testing standard) and a collection timestamp (create date). Missing
+categorical values were explicitly encoded as a dedicated ``Unknown'' category to avoid information loss.
+The creation date was converted to a numerical feature, ``days since reference date'', using 2010-01-01 as
+a reference (predating all samples), then standardized. All categorical variables were one-hot encoded.
+
+We believe that this data is important and can have an effect on the model. As a matter of fact, it is
+known that different regions expose bacteria to different environmental factors such as temperature, UV
+radiation and mutagens. Depending on these factors, mutations may be more frequent and thus affect AMR.
+
+After all this data processing, we are left with a matrix of 1{,}939 samples and 1{,}105 features.
+
+\section{Ensemble Method}
+\label{sec:ensemble}
+
+We chose an ensemble model for this competition as we were primarily focusing on robustness. We want to
+combine the advantages of each model we trained, in the hope of filling the gaps left by any one of them.
+
+\subsection{Models}
+
+\subsubsection{Model Considerations}
+
+While developing our model, we focused on robustness primarily. Our first model performed well on the
+public set (XGBoost: 0.80771). However, we knew it would not perform as well on the private set because of
+the phylogenetic split. Some patterns appearing in the training data do not show up in the private set and
+vice versa. This assumption turned out to be correct, as our first model overfitted the training data and
+performed poorly on the private set (0.69467). This is one of the reasons why we integrated logistic
+regression on top of the gradient boosting models (see Section~\ref{sec:choice}). Combining different
+types of models and averaging their predictions (see Section~\ref{sec:vote}) helped us get a more balanced
+and robust final prediction. We also relied on strong regularization to further reduce overfitting.
+
+Another important point was the class imbalance. The training set contains 1{,}666 samples of class 0 and
+only 273 of class 1, so the ratio is more than 6 to 1. To deal with this, we used cross-validation with
+stratification to ensure that each fold maintains the same proportion of samples for each class as the
+full dataset. Moreover, we used class weights in the models in order to assign greater weight to the
+minority class and lower weight to the other. Interestingly, the competition metric is the F1 score
+instead of accuracy, most likely because of this imbalance. As a matter of fact, with such a skewed
+dataset a model can reach a high accuracy by mostly predicting the majority class. This is what we
+observed during cross-validation: accuracies around 0.87, which do not reflect the difficulty of
+predicting the resistant class.
+
+\subsubsection{Model Choice}
+\label{sec:choice}
+
+\paragraph{XGBoost, CatBoost and LightGBM.} XGBoost, CatBoost and LightGBM are among the most widely used
+gradient boosting frameworks in machine learning and have achieved excellent performance in past
+competitions. They excel at handling sparse, high-dimensional data, and offer built-in regularization and
+robust handling of imbalanced datasets, which makes them well suited to capturing the nonlinear
+interactions among the $k$-mers.
+
+\paragraph{Random forest.} A random forest (from scikit-learn) is an ensemble of decision trees that adds
+robustness to our model.
+
+\paragraph{Logistic regression.} Logistic regression works well as a secondary voter, as it handles
+high-dimensional data well. Regularization also helps to avoid overfitting. Moreover, with balanced class
+weights, it addresses the imbalance between resistant and susceptible samples, penalizing errors on the
+minority class more heavily. As a linear model, it adds diversity to the non-linear trees of the boosting
+models, reducing correlated errors in the soft voting setup. Its main contribution is therefore to
+increase the robustness of the model by adding some stability.
+
+\subsection{Model Vote}
+\label{sec:vote}
+
+The goal of having multiple models is to leverage their complementary strengths and improve the overall
+predictions. Rather than relying on a simple majority vote, we chose to combine the predictions of our
+models through a weighted average, because our first submissions showed that the boosting frameworks
+(XGBoost, LightGBM, CatBoost) could independently achieve good performance on the public leaderboard. The
+primary purpose of including additional models such as the random forest and logistic regression was
+therefore to improve predictions in the cases where boosting was failing.
+
+To determine the optimal contribution of each model to the ensemble, we performed an optimization using
+cross-validated out-of-fold predictions over 5 folds. We use the predictions on the validation folds to
+estimate the performance of each model, and compute the optimal weights with \texttt{scipy.optimize},
+minimizing the log loss of the weighted average. Quite surprisingly, XGBoost seems to be completely
+outperformed by LightGBM and CatBoost (see Table~\ref{tab:weights}), which use slightly different boosting
+methods and optimizations. The random forest is probably too simple in comparison to the boosting methods,
+so it does not capture anything they do not. On the other hand, logistic regression clearly fulfills its
+role: although it is assigned a small weight, it performs as we expected and provides a small improvement
+where boosting is less effective.
+
+Our initial approach had been to set the weights manually, giving higher importance to XGBoost because we
+had obtained a good F1 score on the public leaderboard in our first submissions with it. The results in
+Table~\ref{tab:weights} clearly show that this method is wrong, because it would have added a bias to the
+meta-classifier that would have lowered its performance.
+
+\subsection{Random Search}
+
+For the hyperparameter optimization, we chose to use random search rather than exhaustive grid search
+because we wanted to explore the hyperparameter space as much as possible without having to try a lot of
+values for the hyperparameters that had a small impact on performance.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{lc}
+\toprule
+Model & Weight \\
+\midrule
+XGBoost & 0.0000 \\
+LightGBM & 0.4692 \\
+CatBoost & 0.4560 \\
+Random forest & 0.0000 \\
+Logistic regression & 0.0747 \\
+\bottomrule
+\end{tabular}
+\caption{Weights assigned to each model in the ensemble, obtained by minimizing the log loss of the
+weighted average on out-of-fold predictions.}
+\label{tab:weights}
+\end{table}
+
+\section{Results}
+
+\subsection{Hyperparameter Tuning}
+
+Hyperparameter optimization was performed independently for the five candidate models using
+\texttt{RandomizedSearchCV} (50 trials, 4-fold stratified cross-validation). The search spaces deliberately
+spanned both high-capacity and strongly regularized configurations. Table~\ref{tab:hparams} reports the
+best configuration identified for each model.
+
+\begin{table}[htbp]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+Parameter & LightGBM & CatBoost & XGBoost & Random forest & LogReg \\
+\midrule
+learning rate / depth & 0.0213 / 6 & 0.164 / 3 & 0.0133 / 5 & -- / 5 & -- \\
+n estimators / iterations & 291 & 246 & 247 & 282 & -- \\
+num leaves & 79 & -- & -- & -- & -- \\
+subsample / bagging temp. & 0.810 & 0.577 & 0.876 & -- & -- \\
+colsample bytree / border count & 0.860 & 223 & 0.836 & -- & -- \\
+min child weight / l2 leaf reg & 10.39 & 6.72 & 3 & -- & -- \\
+reg alpha & 0.183 & -- & 0.645 & -- & -- \\
+reg lambda / gamma & 0.608 & -- & 0.349 / 0.203 & -- & -- \\
+max features / bootstrap & -- & -- & -- & sqrt / True & -- \\
+C / l1 ratio / penalty & -- & -- & -- & -- & 6.83 / 0.61 / elasticnet \\
+\bottomrule
+\end{tabular}
+\caption{Best hyperparameter configurations identified by \texttt{RandomizedSearchCV} for the five models
+evaluated. XGBoost and the random forest achieved significantly lower cross-validation scores and were
+assigned zero weight in the final ensemble.}
+\label{tab:hparams}
+\end{table}
+
+The search confirmed the dominance of LightGBM and CatBoost, both converging toward low learning rates and
+strong regularization. The optimal CatBoost configuration is remarkably shallow (depth 3), indicating that
+the TF-IDF and SVD representation is already highly discriminative. Logistic regression consistently
+favored ElasticNet regularization with an L1 ratio of approximately 0.61, confirming that sparse feature
+selection remains beneficial after dimensionality reduction. Despite extensive tuning, XGBoost and the
+random forest lagged behind in internal validation and contributed nothing to the final prediction. The
+retained models were retrained on the full training set using the hyperparameters above before the
+weighted ensemble was built.
+
+\subsection{Score Evolution}
+
+Figure~\ref{fig:scores} shows the macro F1 scores on the public and private leaderboards across our eleven
+submissions, in chronological order. During the competition, only public scores were available. Our first
+submissions, based on a single XGBoost trained on variance-selected $k$-mers and metadata, quickly exceeded
+0.80 on the public leaderboard. However, we strongly suspected severe overfitting: a model that learns
+spurious correlations present in the random split would inevitably fail on phylogenetically distant
+isolates. Rather than continuing to optimize for the public score, we deliberately chose to sacrifice it
+when necessary to improve robustness.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{fig-006.png}
+\caption{Evolution of the public (green) and private (blue) macro F1 scores over the eleven submissions.
+Only the public scores were visible during the competition.}
+\label{fig:scores}
+\end{figure}
+
+We therefore systematically favored stronger regularization, model diversity (introducing LightGBM and
+CatBoost) and conservative blending, even when these changes temporarily lowered the public score,
+sometimes by more than 4 points. One particularly telling decision was to test an extremely regularized
+version without TF-IDF: despite a public score of only 0.761, we submitted it because we believed it would
+reduce specialization to the training distribution. The final phase consisted of letting an automated
+weighting on out-of-fold predictions decide the composition of the ensemble: XGBoost and the random forest
+were assigned zero weight, while LightGBM, CatBoost and a small contribution from logistic regression
+formed the final model.
+
+The private leaderboard, revealed only at the end, validated this strategy: our final submission achieved
+0.776 publicly and 0.752 privately, a gain of 5.7 points on the phylogenetic split compared with our
+initial submission, with the gap between the public and private scores reduced from 0.113 to 0.025.
+
+\section{Discussion}
+
+The private leaderboard results indicate that our models generalize to unseen bacteria from a different
+evolutionary branch. More precisely, our selected and last prediction achieved 0.77632 on the public
+leaderboard and 0.75163 on the private one.
+
+The main area of improvement would be to include more models in the ensemble. Our choice to use a random
+forest alongside boosting methods is redundant, and we should have focused on models that are radically
+different and could have modelled the data differently, such as support vector machines or neural
+networks. For the preprocessing pipeline, we could have explored other feature selection algorithms and
+methods, such as Boruta, mutual information or chi-square, which could have yielded some limited
+improvement.
+
+\section{Statement of Contribution}
+
+We hereby state that all the work presented in this report is that of the authors. Mateo mainly focused on
+the metadata, data loading and exploration, and running the code. Adrien engineered our feature selection
+and Maxime created the meta-model. We all collaborated on the choice and tuning of the models.
+
+\end{document}
